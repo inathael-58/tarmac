@@ -1,4 +1,4 @@
-// Pure domain logic for Tarmac — classification, spec detection, cross-links, and safe Markdown rendering.
+// Pure domain logic for Tarmac — classification, spec detection, cross-links, notes helpers, and safe Markdown rendering.
 
 export const NOTE_TAGS = [
   { id: '', label: 'ไม่มีป้าย', tone: 'muted' },
@@ -18,6 +18,68 @@ export function escapeHtml(value) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+export function getNoteEntries(note) {
+  if (!note || typeof note !== 'object') return [];
+  if (Array.isArray(note.entries)) {
+    return note.entries.filter((e) => e && (String(e.text || '').trim() || String(e.label || '').trim()));
+  }
+  if (note.text && String(note.text).trim()) {
+    return [{ id: 'legacy_1', label: 'โน้ต', kind: 'note', text: String(note.text).trim() }];
+  }
+  return [];
+}
+
+export function hasNoteContent(note) {
+  if (!note) return false;
+  if (note.tag) return true;
+  return getNoteEntries(note).length > 0;
+}
+
+export function hasPromptEntry(note) {
+  return getNoteEntries(note).some((e) => e.kind === 'prompt');
+}
+
+export function getNoteSearchBlob(note) {
+  const entries = getNoteEntries(note);
+  return entries.map((e) => `${e.label || ''} ${e.text || ''}`).join(' ');
+}
+
+/**
+ * Reliable clipboard copy for iOS Safari / standalone PWA as well as desktop browsers.
+ */
+export async function copyTextReliable(text) {
+  const value = String(text ?? '');
+  if (!value) return false;
+
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback (iOS Safari standalone quirk)
+    }
+  }
+
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, value.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 export function relativeTime(isoString) {
@@ -124,10 +186,6 @@ export function classifyPR(pr, manualOverride = 'auto') {
 
   const isReadyToMerge = canMerge && reviewState === 'reviewed' && !hasProblem;
 
-  // Bucket for primary filtering:
-  // 'ready'   -> reviewed + mergeable cleanly
-  // 'review'  -> mergeable cleanly (or CI pending), waiting for review
-  // 'problem' -> conflict, CI fail, needs-fix, or Draft
   let bucket = 'review';
   if (isReadyToMerge) bucket = 'ready';
   else if (hasProblem || pr.isDraft) bucket = 'problem';
@@ -148,22 +206,19 @@ export function classifyPR(pr, manualOverride = 'auto') {
 
 /**
  * Extracts issue references like `#29`, `TavernKit#29`, `inathael-58/TavernKit#29`
- * so cross-repo PRs (like TavernKit sync PRs) automatically link to their target Issue.
+ * so cross-repo PRs automatically link to their target Issue.
  */
 export function extractIssueRefs(text, defaultRepoFull) {
   const refs = new Set();
   if (!text) return refs;
   const owner = defaultRepoFull.split('/')[0];
 
-  // Full owner/repo#num
   for (const m of text.matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/g)) {
     refs.add(`issue:${m[1].toLowerCase()}#${m[2]}`);
   }
-  // Local #num (avoid matching part of owner/repo#num)
   for (const m of text.matchAll(/(?:^|[\s(])#(\d+)\b/g)) {
     refs.add(`issue:${defaultRepoFull.toLowerCase()}#${m[1]}`);
   }
-  // Repo#num within same owner
   for (const m of text.matchAll(/(?:^|[\s(])([A-Za-z0-9_.-]+)#(\d+)\b/g)) {
     if (!m[1].includes('/')) {
       refs.add(`issue:${owner.toLowerCase()}/${m[1].toLowerCase()}#${m[2]}`);
@@ -259,7 +314,6 @@ export function detectSpecs(repos, settings, specStatusMap) {
       });
     };
 
-    // 1. Root files matching spec patterns
     for (const entry of rootEntries) {
       if (entry.type !== 'blob') continue;
       if (EXCLUDED_DOC_FILES.has(entry.name.toLowerCase())) continue;
@@ -269,7 +323,6 @@ export function detectSpecs(repos, settings, specStatusMap) {
       }
     }
 
-    // 2. Dedicated spec/plan folders always scanned
     const dedicatedDirs = [
       { tree: repo.specsTree, prefix: 'specs' },
       { tree: repo.plansTree, prefix: 'plans' },
@@ -282,7 +335,6 @@ export function detectSpecs(repos, settings, specStatusMap) {
       }
     }
 
-    // 3. Optional docs/*.md
     if (includeDocs) {
       for (const entry of repo.docsTree?.entries || []) {
         if (entry.type !== 'blob' || !/\.md$/i.test(entry.name)) continue;
@@ -385,8 +437,11 @@ export function buildQueueMarkdown(pinnedItems, notesMap) {
     const tagLabel = note?.tag && TAG_MAP[note.tag] ? ` [${TAG_MAP[note.tag].label}]` : '';
     lines.push(`- **${item.kindLabel}** \`${item.repoName}\` ${item.title}${tagLabel}`);
     lines.push(`  - Link: ${item.url}`);
-    if (note?.text?.trim()) {
-      lines.push(`  - Note: ${note.text.trim().replace(/\n+/g, ' ')}`);
+    const entries = getNoteEntries(note);
+    for (const entry of entries) {
+      if (!entry.text.trim()) continue;
+      const prefix = entry.label || (entry.kind === 'prompt' ? 'พรอมท์เปิดงาน' : 'โน้ต');
+      lines.push(`  - ${prefix}: ${entry.text.trim().replace(/\n+/g, ' ')}`);
     }
   }
   return lines.join('\n');

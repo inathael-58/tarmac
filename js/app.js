@@ -24,6 +24,11 @@ import {
   NOTE_TAGS,
   TAG_MAP,
   escapeHtml,
+  getNoteEntries,
+  hasNoteContent,
+  hasPromptEntry,
+  getNoteSearchBlob,
+  copyTextReliable,
   relativeTime,
   classifyPR,
   buildLinkedPrMap,
@@ -47,7 +52,7 @@ const runtime = {
     prs: 'all',      // all | ready | review | problem | noted
     issues: 'all',   // all | unlinked | linked | noted
     specs: 'pending',// pending | building | all | done
-    notes: 'all',    // all | <tagId>
+    notes: 'all',    // all | prompts | <tagId>
     repo: 'all',
     search: ''
   },
@@ -77,6 +82,22 @@ function showToast(msg) {
   toastTimer = setTimeout(() => {
     elToast.hidden = true;
   }, 2600);
+}
+
+function flashCopiedButton(btn, defaultHtml) {
+  if (!btn) return;
+  const orig = defaultHtml || btn.innerHTML;
+  btn.classList.add('is-copied');
+  btn.textContent = '✓ คัดลอกแล้ว';
+  clearTimeout(btn._copyTimer);
+  btn._copyTimer = setTimeout(() => {
+    btn.classList.remove('is-copied');
+    btn.innerHTML = orig;
+  }, 1400);
+}
+
+function makeFieldId() {
+  return `f_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
 function applyTheme(theme) {
@@ -215,9 +236,7 @@ function getViewModel() {
     .map((k) => itemByKey.get(k))
     .filter(Boolean);
 
-  const attachedNotesCount = Object.values(runtime.userState.notes || {}).filter(
-    (n) => (n.text && n.text.trim()) || n.tag
-  ).length;
+  const attachedNotesCount = Object.values(runtime.userState.notes || {}).filter(hasNoteContent).length;
   const totalNotesCount = attachedNotesCount + (runtime.userState.standaloneNotes?.length || 0);
 
   return {
@@ -253,17 +272,53 @@ function updateNavBadges(vm) {
 }
 
 // Reusable UI snippets
-function renderNotePreview(key) {
-  const note = runtime.userState.notes[key];
-  if (!note || (!note.text?.trim() && !note.tag)) return '';
+const COPY_ICON_SVG = `<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+
+function renderNoteEntriesPreview(note, sourceType, sourceId, maxShown = 3) {
+  if (!hasNoteContent(note)) return '';
   const tag = note.tag ? TAG_MAP[note.tag] : null;
+  const entries = getNoteEntries(note);
+
   const tagHtml = tag && tag.id
-    ? `<span class="badge badge-${tag.tone}">${escapeHtml(tag.label)}</span>`
+    ? `<div class="note-preview-tags"><span class="badge badge-${tag.tone}">${escapeHtml(tag.label)}</span></div>`
     : '';
-  const textHtml = note.text?.trim()
-    ? `<span class="note-preview-text">${escapeHtml(note.text.trim())}</span>`
+
+  const shown = entries.slice(0, maxShown);
+  const moreCount = Math.max(0, entries.length - shown.length);
+
+  const rowsHtml = shown.map((entry) => {
+    const isPrompt = entry.kind === 'prompt';
+    const labelText = entry.label || (isPrompt ? 'พรอมท์เปิดงาน' : 'โน้ต');
+    const canCopy = Boolean(entry.text && entry.text.trim());
+    return `
+      <div class="note-preview-row ${isPrompt ? 'is-prompt' : ''}">
+        <div class="note-preview-main">
+          <div class="note-preview-head">
+            <span class="note-kind-pill ${isPrompt ? 'is-prompt' : ''}">${escapeHtml(labelText)}</span>
+          </div>
+          ${canCopy ? `<span class="note-preview-text">${escapeHtml(entry.text.trim())}</span>` : ''}
+        </div>
+        ${canCopy ? `
+          <button
+            class="copy-chip-btn"
+            type="button"
+            data-stop-open="1"
+            data-action="copy-saved-entry"
+            data-source="${escapeHtml(sourceType)}"
+            data-source-id="${escapeHtml(sourceId)}"
+            data-entry-id="${escapeHtml(entry.id)}"
+            aria-label="คัดลอก ${escapeHtml(labelText)}"
+          >${COPY_ICON_SVG}<span>คัดลอก</span></button>
+        ` : ''}
+      </div>
+    `;
+  }).join('');
+
+  const moreHtml = moreCount > 0
+    ? `<div class="note-more-hint">+ อีก ${moreCount} ช่องโน้ต (แตะเพื่อดูทั้งหมด)</div>`
     : '';
-  return `<div class="note-preview">${tagHtml}${textHtml}</div>`;
+
+  return `<div class="note-preview-list">${tagHtml}${rowsHtml}${moreHtml}</div>`;
 }
 
 function renderLockIcon(isPrivate) {
@@ -305,7 +360,7 @@ function renderPrCard(pr) {
         ${s.unresolvedThreads > 0 ? `<span class="badge badge-danger">${s.unresolvedThreads} เธรดยังไม่ปิด</span>` : ''}
         ${pr.comments?.totalCount > 0 ? `<span class="badge badge-muted">${pr.comments.totalCount} คอมเมนต์</span>` : ''}
       </div>
-      ${renderNotePreview(pr.key)}
+      ${renderNoteEntriesPreview(runtime.userState.notes[pr.key], 'item', pr.key, 2)}
       <div class="card-actions" data-stop-open="1">
         <button class="mini-btn ${s.reviewState === 'reviewed' ? 'is-ok' : ''}" type="button" data-action="toggle-review" data-key="${escapeHtml(pr.key)}">
           ${s.reviewState === 'reviewed' ? '✓ รีวิวแล้ว' : 'ติ๊กรีวิวแล้ว'}
@@ -345,12 +400,12 @@ function renderIssueCard(issue) {
         ${issue.comments?.totalCount > 0 ? `<span class="badge badge-muted">${issue.comments.totalCount} คอมเมนต์</span>` : ''}
         ${labelsHtml}
       </div>
-      ${renderNotePreview(issue.key)}
+      ${renderNoteEntriesPreview(runtime.userState.notes[issue.key], 'item', issue.key, 2)}
       <div class="card-actions" data-stop-open="1">
         <button class="mini-btn ${isPinned ? 'is-active' : ''}" type="button" data-action="toggle-pin" data-key="${escapeHtml(issue.key)}">
           ${isPinned ? 'ปักหมุดแล้ว' : 'ปักหมุด'}
         </button>
-        <button class="mini-btn" type="button" data-action="open-note" data-key="${escapeHtml(issue.key)}">จดโน้ต</button>
+        <button class="mini-btn" type="button" data-action="open-note" data-key="${escapeHtml(issue.key)}">โน้ต / พรอมท์</button>
         <a class="mini-btn mini-btn-link" href="${escapeHtml(issue.url)}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
       </div>
     </article>
@@ -380,7 +435,7 @@ function renderSpecCard(spec) {
         <span class="badge badge-${st.tone}">${escapeHtml(st.label)}</span>
         ${spec.unbuiltRepo ? `<span class="badge badge-danger">รีโปนี้ยังไม่มีโค้ดหลัก</span>` : ''}
       </div>
-      ${renderNotePreview(spec.key)}
+      ${renderNoteEntriesPreview(runtime.userState.notes[spec.key], 'item', spec.key, 2)}
       <div class="card-actions" data-stop-open="1">
         <button class="mini-btn" type="button" data-action="cycle-spec" data-key="${escapeHtml(spec.key)}">เปลี่ยนสถานะ</button>
         <button class="mini-btn ${isPinned ? 'is-active' : ''}" type="button" data-action="toggle-pin" data-key="${escapeHtml(spec.key)}">
@@ -514,7 +569,8 @@ function renderPrsTab(vm) {
 
   const baseList = vm.prs.filter((pr) => {
     if (repoFilter !== 'all' && pr.repoFull !== repoFilter) return false;
-    if (search && !`${pr.title} ${pr.repoName} ${pr.headRefName} #${pr.number}`.toLowerCase().includes(search)) return false;
+    const noteBlob = getNoteSearchBlob(runtime.userState.notes[pr.key]);
+    if (search && !`${pr.title} ${pr.repoName} ${pr.headRefName} #${pr.number} ${noteBlob}`.toLowerCase().includes(search)) return false;
     return true;
   });
 
@@ -523,7 +579,7 @@ function renderPrsTab(vm) {
     ready: baseList.filter((p) => p.status.isReadyToMerge).length,
     review: baseList.filter((p) => p.status.bucket === 'review').length,
     problem: baseList.filter((p) => p.status.bucket === 'problem').length,
-    noted: baseList.filter((p) => Boolean(runtime.userState.notes[p.key]?.text?.trim() || runtime.userState.notes[p.key]?.tag)).length
+    noted: baseList.filter((p) => hasNoteContent(runtime.userState.notes[p.key])).length
   };
 
   const filtered = baseList.filter((p) => {
@@ -531,7 +587,7 @@ function renderPrsTab(vm) {
     if (f === 'ready') return p.status.isReadyToMerge;
     if (f === 'review') return p.status.bucket === 'review';
     if (f === 'problem') return p.status.bucket === 'problem';
-    if (f === 'noted') return Boolean(runtime.userState.notes[p.key]?.text?.trim() || runtime.userState.notes[p.key]?.tag);
+    if (f === 'noted') return hasNoteContent(runtime.userState.notes[p.key]);
     return true;
   });
 
@@ -548,7 +604,7 @@ function renderPrsTab(vm) {
   `).join('');
 
   return `
-    ${renderRepoToolbar(vm, chips, 'ค้นหาชื่อ PR, branch, รีโป...')}
+    ${renderRepoToolbar(vm, chips, 'ค้นหาชื่อ PR, branch, รีโป หรือโน้ต...')}
     ${filtered.length
       ? `<div class="card-list is-grid">${filtered.map(renderPrCard).join('')}</div>`
       : `<div class="empty-box"><h3>ไม่พบ PR ในหมวดนี้</h3><p>ลองเปลี่ยนตัวกรองหรือกดรีเฟรชเพื่อดึงข้อมูลล่าสุดจาก GitHub</p></div>`}
@@ -561,7 +617,8 @@ function renderIssuesTab(vm) {
 
   const baseList = vm.issues.filter((i) => {
     if (repoFilter !== 'all' && i.repoFull !== repoFilter) return false;
-    if (search && !`${i.title} ${i.repoName} #${i.number}`.toLowerCase().includes(search)) return false;
+    const noteBlob = getNoteSearchBlob(runtime.userState.notes[i.key]);
+    if (search && !`${i.title} ${i.repoName} #${i.number} ${noteBlob}`.toLowerCase().includes(search)) return false;
     return true;
   });
 
@@ -569,14 +626,14 @@ function renderIssuesTab(vm) {
     all: baseList.length,
     unlinked: baseList.filter((i) => i.linkedPrs.length === 0).length,
     linked: baseList.filter((i) => i.linkedPrs.length > 0).length,
-    noted: baseList.filter((i) => Boolean(runtime.userState.notes[i.key]?.text?.trim() || runtime.userState.notes[i.key]?.tag)).length
+    noted: baseList.filter((i) => hasNoteContent(runtime.userState.notes[i.key])).length
   };
 
   const filtered = baseList.filter((i) => {
     const f = runtime.filters.issues;
     if (f === 'unlinked') return i.linkedPrs.length === 0;
     if (f === 'linked') return i.linkedPrs.length > 0;
-    if (f === 'noted') return Boolean(runtime.userState.notes[i.key]?.text?.trim() || runtime.userState.notes[i.key]?.tag);
+    if (f === 'noted') return hasNoteContent(runtime.userState.notes[i.key]);
     return true;
   });
 
@@ -592,7 +649,7 @@ function renderIssuesTab(vm) {
   `).join('');
 
   return `
-    ${renderRepoToolbar(vm, chips, 'ค้นหาชื่อ Issue หรือรีโป...')}
+    ${renderRepoToolbar(vm, chips, 'ค้นหาชื่อ Issue, รีโป หรือโน้ต...')}
     ${filtered.length
       ? `<div class="card-list is-grid">${filtered.map(renderIssueCard).join('')}</div>`
       : `<div class="empty-box"><h3>ไม่พบ Issue ในหมวดนี้</h3><p>Issue ที่เปิดอยู่ทั้งหมดจะแสดงตรงนี้พร้อมเช็กว่ามี PR ผูกอยู่หรือยัง</p></div>`}
@@ -605,7 +662,8 @@ function renderSpecsTab(vm) {
 
   const baseList = vm.specs.filter((s) => {
     if (repoFilter !== 'all' && s.repoFull !== repoFilter) return false;
-    if (search && !`${s.path} ${s.repoName}`.toLowerCase().includes(search)) return false;
+    const noteBlob = getNoteSearchBlob(runtime.userState.notes[s.key]);
+    if (search && !`${s.path} ${s.repoName} ${noteBlob}`.toLowerCase().includes(search)) return false;
     return true;
   });
 
@@ -653,50 +711,57 @@ function renderNotesTab(vm) {
   const tagFilter = runtime.filters.notes;
   const search = runtime.filters.search.trim().toLowerCase();
 
-  // Gather both item-attached notes and standalone notes
-  const entries = [];
+  const records = [];
   for (const [key, note] of Object.entries(runtime.userState.notes || {})) {
-    if (!note || (!note.text?.trim() && !note.tag)) continue;
+    if (!hasNoteContent(note)) continue;
     const item = vm.itemByKey.get(key);
-    entries.push({
+    records.push({
       isStandalone: false,
-      id: key,
+      sourceType: 'item',
+      sourceId: key,
       key,
       title: item ? item.title : key,
       subtitle: item ? `${item.kindLabel} · ${item.repoName}${item.number ? ` #${item.number}` : ''}` : 'รายการที่ปิดแล้วหรือซ่อนอยู่',
-      text: note.text || '',
+      note,
       tag: note.tag || '',
-      updatedAt: note.updatedAt || '',
-      isLive: Boolean(item)
+      hasPrompt: hasPromptEntry(note),
+      searchBlob: getNoteSearchBlob(note),
+      updatedAt: note.updatedAt || ''
     });
   }
 
   for (const sn of runtime.userState.standaloneNotes || []) {
-    entries.push({
+    records.push({
       isStandalone: true,
+      sourceType: 'standalone',
+      sourceId: sn.id,
       id: sn.id,
       title: sn.title || 'โน้ตทั่วไป',
       subtitle: sn.repo ? `โน้ตอิสระ · ${sn.repo.split('/').pop()}` : 'โน้ตอิสระ',
-      repo: sn.repo || '',
-      text: sn.text || '',
+      note: sn,
       tag: sn.tag || '',
-      updatedAt: sn.updatedAt || '',
-      isLive: true
+      hasPrompt: hasPromptEntry(sn),
+      searchBlob: getNoteSearchBlob(sn),
+      updatedAt: sn.updatedAt || ''
     });
   }
 
-  entries.sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0));
+  records.sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0));
 
-  const filtered = entries.filter((e) => {
-    if (tagFilter !== 'all' && e.tag !== tagFilter) return false;
-    if (search && !`${e.title} ${e.subtitle} ${e.text}`.toLowerCase().includes(search)) return false;
+  const filtered = records.filter((e) => {
+    if (tagFilter === 'prompts' && !e.hasPrompt) return false;
+    else if (tagFilter !== 'all' && tagFilter !== 'prompts' && e.tag !== tagFilter) return false;
+    if (search && !`${e.title} ${e.subtitle} ${e.searchBlob}`.toLowerCase().includes(search)) return false;
     return true;
   });
 
+  const promptCount = records.filter((e) => e.hasPrompt).length;
+
   const chips = [
-    `<button class="chip ${tagFilter === 'all' ? 'is-active' : ''}" type="button" data-filter-chip="notes" data-val="all">ทั้งหมด <span class="chip-count">${entries.length}</span></button>`,
+    `<button class="chip ${tagFilter === 'all' ? 'is-active' : ''}" type="button" data-filter-chip="notes" data-val="all">ทั้งหมด <span class="chip-count">${records.length}</span></button>`,
+    `<button class="chip ${tagFilter === 'prompts' ? 'is-active' : ''}" type="button" data-filter-chip="notes" data-val="prompts">พรอมท์เปิดงาน <span class="chip-count">${promptCount}</span></button>`,
     ...NOTE_TAGS.filter((t) => t.id).map((t) => {
-      const cnt = entries.filter((e) => e.tag === t.id).length;
+      const cnt = records.filter((e) => e.tag === t.id).length;
       return `<button class="chip ${tagFilter === t.id ? 'is-active' : ''}" type="button" data-filter-chip="notes" data-val="${t.id}">${escapeHtml(t.label)} <span class="chip-count">${cnt}</span></button>`;
     })
   ].join('');
@@ -704,27 +769,23 @@ function renderNotesTab(vm) {
   return `
     <div class="toolbar">
       <div class="toolbar-row">
-        <input class="search-input" type="search" data-filter-search placeholder="ค้นหาในโน้ตส่วนตัว..." value="${escapeHtml(runtime.filters.search)}" />
+        <input class="search-input" type="search" data-filter-search placeholder="ค้นหาในโน้ตหรือพรอมท์..." value="${escapeHtml(runtime.filters.search)}" />
         <button class="btn btn-primary" type="button" data-action="new-standalone-note">+ โน้ตใหม่</button>
       </div>
       <div class="chip-row">${chips}</div>
     </div>
     ${filtered.length
-      ? `<div class="card-list is-grid">${filtered.map((e) => {
-          const tag = e.tag ? TAG_MAP[e.tag] : null;
-          return `
+      ? `<div class="card-list is-grid">${filtered.map((e) => `
             <article class="item-card" ${e.isStandalone ? `data-edit-standalone="${escapeHtml(e.id)}"` : `data-open-key="${escapeHtml(e.key)}"`}>
               <div class="card-meta">
                 <span class="repo-tag">${escapeHtml(e.subtitle)}</span>
                 <span class="time-text">${escapeHtml(relativeTime(e.updatedAt))}</span>
               </div>
               <h3 class="card-title">${escapeHtml(e.title)}</h3>
-              ${tag && tag.id ? `<div class="badge-row"><span class="badge badge-${tag.tone}">${escapeHtml(tag.label)}</span></div>` : ''}
-              ${e.text.trim() ? `<div class="note-preview"><span class="note-preview-text">${escapeHtml(e.text.trim())}</span></div>` : ''}
+              ${renderNoteEntriesPreview(e.note, e.sourceType, e.sourceId, 5)}
             </article>
-          `;
-        }).join('')}</div>`
-      : `<div class="empty-box"><h3>ยังไม่มีโน้ตในหมวดนี้</h3><p>แตะการ์ด PR, Issue หรือ Spec ใดก็ได้เพื่อแปะโน้ตและติดป้าย <strong>รอเรทลิมิต</strong> หรือกด <strong>+ โน้ตใหม่</strong> ด้านบน</p></div>`}
+          `).join('')}</div>`
+      : `<div class="empty-box"><h3>ยังไม่มีโน้ตในหมวดนี้</h3><p>แตะการ์ด PR, Issue หรือ Spec ใดก็ได้เพื่อแปะโน้ตหลายช่องหรือเก็บ <strong>พรอมท์เปิดงาน</strong> หรือกด <strong>+ โน้ตใหม่</strong> ด้านบน</p></div>`}
   `;
 }
 
@@ -769,27 +830,124 @@ function closeSheet() {
   runtime.sheetContext = null;
 }
 
+// Multi-field note editor helpers
+function renderFieldCardHtml(entry, idx, total) {
+  const isPrompt = entry.kind === 'prompt';
+  const placeholder = isPrompt
+    ? 'วางพรอมท์เปิดงานที่เตรียมไว้ เช่น สั่งทำต่อจากสเปคหรือแก้จุดค้าง...'
+    : 'จดโน้ต สิ่งที่ต้องเช็ก ลิงก์อ้างอิง หรือเหตุผลที่พักไว้...';
+  const labelPlaceholder = isPrompt
+    ? 'ชื่อพรอมท์ เช่น พรอมท์เปิดงาน'
+    : `หัวข้อช่องที่ ${idx + 1} เช่น เช็กลิสต์, บั๊กที่เจอ`;
+
+  return `
+    <div class="note-field-card ${isPrompt ? 'is-prompt' : ''}" data-field-card data-field-id="${escapeHtml(entry.id)}" data-field-kind="${isPrompt ? 'prompt' : 'note'}">
+      <div class="note-field-head">
+        <input
+          class="field-label-input"
+          type="text"
+          data-field-label
+          placeholder="${escapeHtml(labelPlaceholder)}"
+          value="${escapeHtml(entry.label || '')}"
+        />
+        <button
+          class="field-kind-btn ${isPrompt ? 'is-prompt' : ''}"
+          type="button"
+          data-action="toggle-field-kind"
+          title="สลับประเภทระหว่างโน้ตกับพรอมท์"
+        >${isPrompt ? 'พรอมท์' : 'โน้ต'}</button>
+        <button
+          class="copy-chip-btn"
+          type="button"
+          data-action="copy-draft-field"
+          aria-label="คัดลอกข้อความในช่องนี้"
+        >${COPY_ICON_SVG}<span>คัดลอก</span></button>
+        ${total > 1 ? `
+          <button
+            class="field-del-btn"
+            type="button"
+            data-action="remove-draft-field"
+            aria-label="ลบช่องนี้"
+            title="ลบช่องนี้"
+          >×</button>
+        ` : ''}
+      </div>
+      <textarea
+        class="textarea note-field-textarea ${isPrompt ? 'is-prompt' : ''}"
+        data-field-text
+        placeholder="${escapeHtml(placeholder)}"
+      >${escapeHtml(entry.text || '')}</textarea>
+    </div>
+  `;
+}
+
+function collectDraftEntriesFromDom() {
+  const cards = [...elSheetBody.querySelectorAll('[data-field-card]')];
+  const now = new Date().toISOString();
+  return cards.map((card) => ({
+    id: card.dataset.fieldId || makeFieldId(),
+    kind: card.dataset.fieldKind === 'prompt' ? 'prompt' : 'note',
+    label: (card.querySelector('[data-field-label]')?.value || '').trim(),
+    text: card.querySelector('[data-field-text]')?.value || '',
+    updatedAt: now
+  }));
+}
+
+function rerenderDraftFields(entries, focusLast = false) {
+  const container = elSheetBody.querySelector('#note-fields-container');
+  if (!container) return;
+  const list = entries.length > 0
+    ? entries
+    : [{ id: makeFieldId(), label: '', kind: 'note', text: '' }];
+  container.innerHTML = list.map((e, i) => renderFieldCardHtml(e, i, list.length)).join('');
+  if (focusLast) {
+    const textareas = container.querySelectorAll('[data-field-text]');
+    const last = textareas[textareas.length - 1];
+    if (last) {
+      last.focus();
+      last.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
+}
+
+function renderMultiNoteFieldsBlock(entries, showSaveButtons, saveActionHtml) {
+  const list = entries.length > 0
+    ? entries
+    : [{ id: makeFieldId(), label: '', kind: 'note', text: '' }];
+
+  return `
+    <div id="note-fields-container" class="note-fields-container">
+      ${list.map((e, i) => renderFieldCardHtml(e, i, list.length)).join('')}
+    </div>
+    <div class="btn-row add-field-row">
+      <button class="btn btn-sm" type="button" data-action="add-draft-field" data-kind="note">+ เพิ่มช่องโน้ต</button>
+      <button class="btn btn-sm btn-prompt-add" type="button" data-action="add-draft-field" data-kind="prompt">+ เพิ่มพรอมท์เปิดงาน</button>
+    </div>
+    ${showSaveButtons ? `<div class="btn-row" style="margin-top:10px">${saveActionHtml}</div>` : ''}
+  `;
+}
+
 function renderNoteEditorBlock(key) {
-  const note = runtime.userState.notes[key] || { text: '', tag: '' };
+  const note = runtime.userState.notes[key] || { tag: '', entries: [] };
+  const entries = getNoteEntries(note);
   const tagButtons = NOTE_TAGS.map((t) => `
     <button class="seg-btn ${note.tag === t.id ? 'is-active' : ''}" type="button" data-note-tag="${escapeHtml(t.id)}">
       ${escapeHtml(t.label)}
     </button>
   `).join('');
 
+  const saveButtonsHtml = `
+    <button class="btn btn-primary btn-sm" type="button" data-action="save-item-note" data-key="${escapeHtml(key)}">บันทึกโน้ต</button>
+    ${hasNoteContent(note) ? `<button class="btn btn-danger btn-sm" type="button" data-action="clear-item-note" data-key="${escapeHtml(key)}">ล้างทั้งหมด</button>` : ''}
+  `;
+
   return `
     <div class="sheet-section">
-      <h3 class="sheet-section-title">Personal Note & ป้ายส่วนตัว</h3>
+      <h3 class="sheet-section-title">Personal Notes & พรอมท์เปิดงาน</h3>
       <div class="field">
         <div class="seg-row" data-note-tag-group>${tagButtons}</div>
       </div>
-      <div class="field">
-        <textarea id="sheet-note-text" class="textarea" placeholder="จดโน้ตค้างไว้ เช่น สิ่งที่ต้องเช็ก, พรอมต์ที่เตรียมยิงต่อ, เหตุผลที่พักไว้...">${escapeHtml(note.text || '')}</textarea>
-      </div>
-      <div class="btn-row">
-        <button class="btn btn-primary btn-sm" type="button" data-action="save-item-note" data-key="${escapeHtml(key)}">บันทึกโน้ต</button>
-        ${(note.text || note.tag) ? `<button class="btn btn-danger btn-sm" type="button" data-action="clear-item-note" data-key="${escapeHtml(key)}">ล้างโน้ต</button>` : ''}
-      </div>
+      ${renderMultiNoteFieldsBlock(entries, true, saveButtonsHtml)}
     </div>
   `;
 }
@@ -799,7 +957,6 @@ async function openItemSheet(key) {
   const item = vm.itemByKey.get(key);
 
   if (!item) {
-    // Orphaned note for a closed PR/Issue
     openSheet(
       'โน้ตจากรายการเดิม',
       key,
@@ -952,7 +1109,8 @@ async function openItemSheet(key) {
 function openStandaloneNoteSheet(noteId = null) {
   const vm = getViewModel();
   const existing = noteId ? runtime.userState.standaloneNotes.find((n) => n.id === noteId) : null;
-  const note = existing || { id: '', title: '', repo: '', tag: 'rate-limit', text: '' };
+  const note = existing || { id: '', title: '', repo: '', tag: 'rate-limit', entries: [] };
+  const entries = getNoteEntries(note);
 
   const repoOpts = [
     `<option value="">ไม่ระบุรีโป (โน้ตทั่วไป)</option>`,
@@ -965,9 +1123,14 @@ function openStandaloneNoteSheet(noteId = null) {
     </button>
   `).join('');
 
+  const saveActionHtml = `
+    <button class="btn btn-primary" type="button" data-action="save-standalone-note" data-id="${escapeHtml(note.id)}">บันทึกโน้ต</button>
+    ${existing ? `<button class="btn btn-danger" type="button" data-action="delete-standalone-note" data-id="${escapeHtml(note.id)}">ลบโน้ต</button>` : ''}
+  `;
+
   const bodyHtml = `
     <div class="field">
-      <label class="field-label" for="sn-title">หัวข้อโน้ต</label>
+      <label class="field-label" for="sn-title">หัวข้อโน้ต / ชื่อชุดงาน</label>
       <input id="sn-title" class="text-input" type="text" placeholder="เช่น คิวงานที่จะสั่งหลังโควต้ารีเซ็ต" value="${escapeHtml(note.title)}" />
     </div>
     <div class="field">
@@ -979,12 +1142,8 @@ function openStandaloneNoteSheet(noteId = null) {
       <div class="seg-row" data-note-tag-group>${tagButtons}</div>
     </div>
     <div class="field">
-      <label class="field-label" for="sn-text">รายละเอียด</label>
-      <textarea id="sn-text" class="textarea" placeholder="พิมพ์โน้ต พรอมต์ หรือเช็กลิสต์ที่เตรียมไว้...">${escapeHtml(note.text)}</textarea>
-    </div>
-    <div class="btn-row">
-      <button class="btn btn-primary" type="button" data-action="save-standalone-note" data-id="${escapeHtml(note.id)}">บันทึกโน้ต</button>
-      ${existing ? `<button class="btn btn-danger" type="button" data-action="delete-standalone-note" data-id="${escapeHtml(note.id)}">ลบโน้ต</button>` : ''}
+      <span class="field-label">ช่องโน้ต & พรอมท์เปิดงาน (เพิ่มได้หลายช่อง)</span>
+      ${renderMultiNoteFieldsBlock(entries, true, saveActionHtml)}
     </div>
   `;
 
@@ -1213,6 +1372,7 @@ elMain.addEventListener('click', async (e) => {
 
   const actionEl = e.target.closest('[data-action]');
   if (actionEl) {
+    e.stopPropagation();
     await handleAction(actionEl);
     return;
   }
@@ -1292,6 +1452,82 @@ async function handleAction(el) {
   const action = el.dataset.action;
   const key = el.dataset.key;
 
+  if (action === 'copy-saved-entry') {
+    const source = el.dataset.source;
+    const sourceId = el.dataset.sourceId;
+    const entryId = el.dataset.entryId;
+    const record = source === 'standalone'
+      ? runtime.userState.standaloneNotes.find((n) => n.id === sourceId)
+      : runtime.userState.notes[sourceId];
+    const entry = getNoteEntries(record).find((e) => e.id === entryId);
+    const text = entry?.text?.trim() || '';
+    if (!text) {
+      showToast('ไม่มีข้อความในช่องนี้');
+      return;
+    }
+    const ok = await copyTextReliable(text);
+    if (ok) {
+      flashCopiedButton(el, `${COPY_ICON_SVG}<span>คัดลอก</span>`);
+      showToast(`คัดลอก "${entry.label || (entry.kind === 'prompt' ? 'พรอมท์เปิดงาน' : 'โน้ต')}" แล้ว`);
+    } else {
+      showToast('คัดลอกไม่สำเร็จ กรุณาลองอีกครั้ง');
+    }
+    return;
+  }
+
+  if (action === 'copy-draft-field') {
+    const card = el.closest('[data-field-card]');
+    const text = card?.querySelector('[data-field-text]')?.value?.trim() || '';
+    if (!text) {
+      showToast('ช่องนี้ยังไม่มีข้อความให้คัดลอก');
+      return;
+    }
+    const ok = await copyTextReliable(text);
+    if (ok) {
+      flashCopiedButton(el, `${COPY_ICON_SVG}<span>คัดลอก</span>`);
+      showToast('คัดลอกข้อความแล้ว');
+    } else {
+      showToast('คัดลอกไม่สำเร็จ กรุณาลองอีกครั้ง');
+    }
+    return;
+  }
+
+  if (action === 'add-draft-field') {
+    const kind = el.dataset.kind === 'prompt' ? 'prompt' : 'note';
+    const current = collectDraftEntriesFromDom();
+    current.push({
+      id: makeFieldId(),
+      kind,
+      label: kind === 'prompt' ? 'พรอมท์เปิดงาน' : '',
+      text: ''
+    });
+    rerenderDraftFields(current, true);
+    return;
+  }
+
+  if (action === 'remove-draft-field') {
+    const card = el.closest('[data-field-card]');
+    const targetId = card?.dataset.fieldId;
+    const current = collectDraftEntriesFromDom().filter((e) => e.id !== targetId);
+    rerenderDraftFields(current, false);
+    return;
+  }
+
+  if (action === 'toggle-field-kind') {
+    const card = el.closest('[data-field-card]');
+    const targetId = card?.dataset.fieldId;
+    const current = collectDraftEntriesFromDom().map((e) => {
+      if (e.id !== targetId) return e;
+      const nextKind = e.kind === 'prompt' ? 'note' : 'prompt';
+      let nextLabel = e.label;
+      if (nextKind === 'prompt' && (!nextLabel || nextLabel === 'โน้ต')) nextLabel = 'พรอมท์เปิดงาน';
+      else if (nextKind === 'note' && nextLabel === 'พรอมท์เปิดงาน') nextLabel = '';
+      return { ...e, kind: nextKind, label: nextLabel };
+    });
+    rerenderDraftFields(current, false);
+    return;
+  }
+
   if (action === 'toggle-pin') {
     let added = false;
     commitUserState((st) => {
@@ -1336,25 +1572,29 @@ async function handleAction(el) {
 
   if (action === 'open-note') {
     await openItemSheet(key);
-    document.getElementById('sheet-note-text')?.focus();
+    elSheetBody.querySelector('[data-field-text]')?.focus();
     return;
   }
 
   if (action === 'save-item-note') {
-    const text = document.getElementById('sheet-note-text')?.value || '';
+    const entries = collectDraftEntriesFromDom().filter((e) => e.text.trim() || e.label.trim());
     const activeTag = elSheetBody.querySelector('[data-note-tag].is-active')?.dataset.noteTag || '';
     commitUserState((st) => {
-      if (!text.trim() && !activeTag) {
+      if (entries.length === 0 && !activeTag) {
         delete st.notes[key];
       } else {
         st.notes[key] = {
-          text: text.trim(),
           tag: activeTag,
+          entries: entries.map((e) => ({
+            ...e,
+            text: e.text.trim(),
+            label: e.label.trim()
+          })),
           updatedAt: new Date().toISOString()
         };
       }
     });
-    showToast('บันทึกโน้ตแล้ว');
+    showToast(`บันทึกโน้ตแล้ว (${entries.length} ช่อง)`);
     renderMain();
     return;
   }
@@ -1363,7 +1603,7 @@ async function handleAction(el) {
     commitUserState((st) => {
       delete st.notes[key];
     });
-    showToast('ล้างโน้ตแล้ว');
+    showToast('ล้างโน้ตทั้งหมดแล้ว');
     renderMain();
     openItemSheet(key);
     return;
@@ -1411,11 +1651,17 @@ async function handleAction(el) {
     const id = el.dataset.id || `n_${Date.now()}`;
     const title = (document.getElementById('sn-title')?.value || '').trim();
     const repo = document.getElementById('sn-repo')?.value || '';
-    const text = (document.getElementById('sn-text')?.value || '').trim();
     const tag = elSheetBody.querySelector('[data-note-tag].is-active')?.dataset.noteTag || '';
+    const entries = collectDraftEntriesFromDom()
+      .filter((e) => e.text.trim() || e.label.trim())
+      .map((e) => ({
+        ...e,
+        label: e.label.trim(),
+        text: e.text.trim()
+      }));
 
-    if (!title && !text) {
-      showToast('กรุณาพิมพ์หัวข้อหรือเนื้อหาโน้ต');
+    if (!title && entries.length === 0) {
+      showToast('กรุณาพิมพ์หัวข้อหรือเนื้อหาอย่างน้อย 1 ช่อง');
       return;
     }
 
@@ -1426,13 +1672,13 @@ async function handleAction(el) {
         title: title || 'โน้ตทั่วไป',
         repo,
         tag,
-        text,
+        entries,
         updatedAt: new Date().toISOString()
       };
       if (idx >= 0) st.standaloneNotes[idx] = record;
       else st.standaloneNotes.unshift(record);
     });
-    showToast('บันทึกโน้ตแล้ว');
+    showToast(`บันทึกโน้ตแล้ว (${entries.length} ช่อง)`);
     closeSheet();
     renderMain();
     return;
@@ -1452,12 +1698,8 @@ async function handleAction(el) {
   if (action === 'copy-queue') {
     const vm = getViewModel();
     const md = buildQueueMarkdown(vm.pinnedItems, runtime.userState.notes);
-    try {
-      await navigator.clipboard.writeText(md);
-      showToast('คัดลอกคิวงานเป็น Markdown แล้ว');
-    } catch {
-      showToast('คัดลอกไม่สำเร็จ กรุณาลองอีกครั้ง');
-    }
+    const ok = await copyTextReliable(md);
+    showToast(ok ? 'คัดลอกคิวงานเป็น Markdown แล้ว' : 'คัดลอกไม่สำเร็จ กรุณาลองอีกครั้ง');
     return;
   }
 
@@ -1471,13 +1713,13 @@ async function handleAction(el) {
       `Title: ${item.title}`,
       `URL: ${item.url}`
     ];
-    if (note?.text?.trim()) lines.push(`Personal Note: ${note.text.trim()}`);
-    try {
-      await navigator.clipboard.writeText(lines.join('\n'));
-      showToast('คัดลอกบริบทงานแล้ว');
-    } catch {
-      showToast('คัดลอกไม่สำเร็จ');
+    for (const entry of getNoteEntries(note)) {
+      if (!entry.text.trim()) continue;
+      const prefix = entry.label || (entry.kind === 'prompt' ? 'พรอมท์เปิดงาน' : 'โน้ต');
+      lines.push(`\n### ${prefix}\n${entry.text.trim()}`);
     }
+    const ok = await copyTextReliable(lines.join('\n'));
+    showToast(ok ? 'คัดลอกบริบทงานแล้ว' : 'คัดลอกไม่สำเร็จ');
     return;
   }
 

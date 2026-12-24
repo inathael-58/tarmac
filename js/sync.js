@@ -11,7 +11,7 @@ const GIST_DESCRIPTION = 'Tarmac — GitHub Progress Dashboard State';
 
 export function createDefaultState() {
   return {
-    version: 1,
+    version: 2,
     updatedAt: null,
     pinned: [],
     notes: {},
@@ -27,17 +27,82 @@ export function createDefaultState() {
   };
 }
 
+export function normalizeEntries(rawEntries, legacyText, updatedAt) {
+  if (Array.isArray(rawEntries)) {
+    return rawEntries
+      .filter((e) => e && typeof e === 'object')
+      .map((e, idx) => ({
+        id: String(e.id || `e_${idx}_${Date.now()}`),
+        label: String(e.label ?? '').trim(),
+        kind: e.kind === 'prompt' ? 'prompt' : 'note',
+        text: String(e.text ?? ''),
+        updatedAt: e.updatedAt || updatedAt || ''
+      }))
+      .filter((e) => e.text.trim() || e.label.trim());
+  }
+
+  const trimmed = String(legacyText || '').trim();
+  if (trimmed) {
+    return [
+      {
+        id: 'legacy_1',
+        label: 'โน้ต',
+        kind: 'note',
+        text: trimmed,
+        updatedAt: updatedAt || ''
+      }
+    ];
+  }
+  return [];
+}
+
+function normalizeAttachedNotes(rawNotes) {
+  const out = {};
+  if (!rawNotes || typeof rawNotes !== 'object') return out;
+  for (const [key, val] of Object.entries(rawNotes)) {
+    if (!val || typeof val !== 'object') continue;
+    const tag = String(val.tag || '');
+    const updatedAt = val.updatedAt || '';
+    const entries = normalizeEntries(val.entries, val.text, updatedAt);
+    if (!tag && entries.length === 0) continue;
+    out[key] = {
+      tag,
+      entries,
+      updatedAt
+    };
+  }
+  return out;
+}
+
+function normalizeStandaloneNotes(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .filter((n) => n && typeof n === 'object')
+    .map((n, idx) => {
+      const updatedAt = n.updatedAt || '';
+      const entries = normalizeEntries(n.entries, n.text, updatedAt);
+      return {
+        id: String(n.id || `n_${idx}_${Date.now()}`),
+        title: String(n.title || 'โน้ตทั่วไป'),
+        repo: String(n.repo || ''),
+        tag: String(n.tag || ''),
+        entries,
+        updatedAt
+      };
+    });
+}
+
 export function normalizeState(raw) {
   const base = createDefaultState();
   if (!raw || typeof raw !== 'object') return base;
   return {
-    version: 1,
+    version: 2,
     updatedAt: raw.updatedAt || null,
     pinned: Array.isArray(raw.pinned) ? [...new Set(raw.pinned)] : [],
-    notes: raw.notes && typeof raw.notes === 'object' ? { ...raw.notes } : {},
+    notes: normalizeAttachedNotes(raw.notes),
     prOverrides: raw.prOverrides && typeof raw.prOverrides === 'object' ? { ...raw.prOverrides } : {},
     specStatus: raw.specStatus && typeof raw.specStatus === 'object' ? { ...raw.specStatus } : {},
-    standaloneNotes: Array.isArray(raw.standaloneNotes) ? raw.standaloneNotes : [],
+    standaloneNotes: normalizeStandaloneNotes(raw.standaloneNotes),
     settings: {
       ...base.settings,
       ...(raw.settings && typeof raw.settings === 'object' ? raw.settings : {}),
