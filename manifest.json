@@ -1,0 +1,25 @@
+{
+  "name": "Tarmac — GitHub Progress Board",
+  "short_name": "Tarmac",
+  "description": "บอร์ดติดตามคิว PR, Issues, สเปคค้าง และโน้ตส่วนตัวบน GitHub",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0c1017",
+  "theme_color": "#0c1017",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}
