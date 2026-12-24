@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tarmac-shell-v1';
+const CACHE_NAME = 'tarmac-shell-v2';
 const APP_SHELL = [
   './',
   './index.html',
